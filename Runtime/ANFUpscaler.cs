@@ -5,37 +5,155 @@
 //
 //=============================================================================
 
+#if ANF_CORE_17_7 || (ANF_CORE_17_6 && ENABLE_UPSCALER_FRAMEWORK)
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.RenderGraphModule.Util;
-using UnityEngine.Scripting;
-
-#if UNITY_EDITOR
-using UnityEditor;
-#endif
 
 namespace Qualcomm.ANF.Runtime
 {
     /// <summary>
-    /// ANF Upscaler integration for Unity 6.6's Upscaler Framework.
+    /// ANF Upscaler integration for Unity 6's Upscaler Framework.
     /// </summary>
-    public class ANFUpscaler : AbstractUpscaler
+    public partial class ANFUpscaler : AbstractUpscaler
     {
         public const string UpscalerName = "ANF Upscaler";
 
+        /// <summary>
+        /// Stable upscaler identity serialized into URP Assets. This value must never
+        /// change once shipped and must not be localized.
+        /// </summary>
+        public const string UpscalerId = "qualcomm.anf";
 
         // AnfFormat enum values that correspond to depth buffer formats.
         // These must match the AnfFormat enum in the native ANF SDK headers.
         private const uint _anfFormatD32Float = 3;   // ANF_FORMAT_D32_FLOAT
         private const uint _anfFormatD24S8Unorm = 4; // ANF_FORMAT_D24S8_UNORM
 
+        // Device support is process-wide and queried only on the main thread.
+        // Retry transient failures, but bound SDK work on persistently failing devices.
+        private const int MaxConsecutiveSupportProbeFailures = 3;
+        private static int s_ConsecutiveSupportProbeFailures;
+        private static bool? s_IsSupportedOnDevice;
+        private static bool s_HasLoggedUnsupportedReason;
+        private static readonly HashSet<string> s_LoggedSupportProbeWarnings = new HashSet<string>();
+        private readonly HashSet<string> m_LoggedValidationWarnings = new HashSet<string>();
+
         public override string name => UpscalerName;
         public override bool isTemporal => true;
         public override bool supportsSharpening => false;
         public override bool hasQualityMode => true;
+
+        private bool GetIsSupportedOnDevice()
+        {
+            if (s_IsSupportedOnDevice.HasValue)
+            {
+                return s_IsSupportedOnDevice.Value;
+            }
+
+            bool isSupported = CheckFeatureAvailable(out string reason, out bool shouldCacheResult);
+            if (shouldCacheResult)
+            {
+                s_IsSupportedOnDevice = isSupported;
+            }
+
+            if (!isSupported)
+            {
+                if (shouldCacheResult && !s_HasLoggedUnsupportedReason)
+                {
+                    s_HasLoggedUnsupportedReason = true;
+                    ANFLogger.LogWarning($"Upscaler: ANF is not supported on this device: {reason}");
+                }
+                else if (!shouldCacheResult && s_LoggedSupportProbeWarnings.Add(reason))
+                {
+                    ANFLogger.LogWarning($"Upscaler: ANF device-support probe will be retried: {reason}");
+                }
+            }
+
+            return isSupported;
+        }
+
+        internal static void ResetDeviceSupportCache()
+        {
+            s_IsSupportedOnDevice = null;
+            s_ConsecutiveSupportProbeFailures = 0;
+            s_HasLoggedUnsupportedReason = false;
+            s_LoggedSupportProbeWarnings.Clear();
+        }
+
+        private static bool CheckFeatureAvailable(out string reason, out bool shouldCacheResult)
+        {
+            if (!ANFUpscalerLifecycle.IsGraphicsApiSupported(out var graphicsApi))
+            {
+                bool graphicsDeviceReady = ANFUpscalerLifecycle.IsGraphicsDeviceReady(graphicsApi);
+                reason = graphicsDeviceReady
+                    ? $"unsupported graphics API {graphicsApi}; ANF requires Vulkan."
+                    : $"graphics device is not ready ({graphicsApi}); support will be checked again when it is ready.";
+                shouldCacheResult = graphicsDeviceReady;
+                return false;
+            }
+
+            if (!ANFUpscalerLifecycle.IsAndroidPlayerOrTestBypass)
+            {
+                reason = $"runtime platform {Application.platform} is not an Android player; ANF requires Android.";
+                shouldCacheResult = true;
+                return false;
+            }
+
+            if (!ANFUpscalerLifecycle.TryProbeNativePlugin(out reason))
+            {
+                shouldCacheResult = true;
+                return false;
+            }
+
+            AnfDeviceSupport deviceSupport =
+                ANFUpscalerLifecycle.QueryDeviceSupport(out string queryFailureReason);
+            if (queryFailureReason != null)
+            {
+                reason = queryFailureReason;
+                shouldCacheResult = true;
+                return false;
+            }
+
+            if (deviceSupport == AnfDeviceSupport.Supported ||
+                deviceSupport == AnfDeviceSupport.NotSupported ||
+                deviceSupport == AnfDeviceSupport.NotReady)
+            {
+                s_ConsecutiveSupportProbeFailures = 0;
+            }
+
+            if (deviceSupport == AnfDeviceSupport.NotReady)
+            {
+                reason = "graphics device is not ready; ANF support will be checked again when it is ready.";
+                shouldCacheResult = false;
+                return false;
+            }
+
+            if (deviceSupport == AnfDeviceSupport.NotSupported)
+            {
+                reason = "the ANF SDK reports that temporal super resolution is not supported on this Vulkan device.";
+                shouldCacheResult = true;
+                return false;
+            }
+
+            if (deviceSupport != AnfDeviceSupport.Supported)
+            {
+                s_ConsecutiveSupportProbeFailures++;
+                shouldCacheResult = s_ConsecutiveSupportProbeFailures >= MaxConsecutiveSupportProbeFailures;
+                reason = shouldCacheResult
+                    ? $"the ANF SDK device-support probe kept failing ({s_ConsecutiveSupportProbeFailures} consecutive failures); treating this device as not supported."
+                    : $"the ANF SDK device-support probe failed ({deviceSupport}); support will be checked again.";
+                return false;
+            }
+
+            reason = null;
+            shouldCacheResult = true;
+            return true;
+        }
 
         /// <summary>
         /// Delegates to Unity's built-in STP jitter pattern. Dispatch converts the
@@ -61,11 +179,20 @@ namespace Qualcomm.ANF.Runtime
                 throw new ArgumentException($"ANF upscaler requires {nameof(ANFUpscalerOptions)} options when options are provided.", nameof(options));
             }
 
+            // Always return a context, even when the device cannot run ANF. The framework does not
+            // cache null temporal contexts and emits a warning on every acquisition. Normal priority
+            // selection already checks isSupportedOnDevice; a forced SetUpscaler selection is kept
+            // inert by the support gate in RecordRenderGraph instead.
             return new ANFUpscalerContext(displayResolution);
         }
 
         public override UpscalerResolutionInfo GetResolutionInfo(Vector2Int displayResolution, UpscalerOptions options)
         {
+            if (!isSupportedOnDevice)
+            {
+                return base.GetResolutionInfo(displayResolution, options);
+            }
+
             if (displayResolution.x > 0 && displayResolution.y > 0 &&
                 (displayResolution.x & 1) == 0 && (displayResolution.y & 1) == 0)
             {
@@ -130,6 +257,8 @@ namespace Qualcomm.ANF.Runtime
                 return;
             }
 
+            RecordRetiredNativeHandleCleanupPass(renderGraph);
+
             if (frameData == null)
             {
                 ANFLogger.LogWarning("RecordRenderGraph: frameData is null. Upscaler will be skipped.");
@@ -142,6 +271,8 @@ namespace Qualcomm.ANF.Runtime
                 return;
             }
 
+            // The ANF SDK's SR API has no reactive/transparency-mask resource.
+            // Core 17.7's reactiveMask input is intentionally ignored; Core 17.6 has no such input.
             var io = frameData.Get<UpscalingIO>();
 
             // ── FrameState boundary log (throttled every 30 frames) ───────────
@@ -178,6 +309,19 @@ namespace Qualcomm.ANF.Runtime
                 return;
             }
 
+            // A user can force-select ANF through URP even when the priority list would reject it.
+            // Keep that context inert when the native capability probe rejects the device.
+            if (!isSupportedOnDevice)
+            {
+                return;
+            }
+
+            if (anfContext.IsTerminallyInert)
+            {
+                LogNativeInitializationFailureOnce(anfContext);
+                return;
+            }
+
             // ── ANF-internal readiness check ─────────────────────────────────
             // ANF decides here whether it can upscale this frame.  Each check
             // below is an ANF-internal degradation: the upscaler reports WHY it
@@ -185,9 +329,9 @@ namespace Qualcomm.ANF.Runtime
             // This separation prevents ANF from silently recording pipeline-level
             // fallback events and ensures the decision layer (ANF) is distinct
             // from the execution layer (bypass blit).
-            if (!ValidateUnsupportedPath(io.numActiveViews, io.dynamicResolution, io.preUpscaleResolution, io.postUpscaleResolution, out string unsupportedReason))
+            if (!ValidateUnsupportedPath(io.numActiveViews, io.dynamicResolution, io.preUpscaleResolution, io.postUpscaleResolution, out string unsupportedReason, out string warningCategory))
             {
-                ANFLogger.LogWarning($"Upscaler: unsupported ANF dispatch path ({unsupportedReason}); bypassing.");
+                LogValidationWarningOnce($"path:{warningCategory}", $"Upscaler: unsupported ANF dispatch path ({unsupportedReason}); bypassing.");
                 return;
             }
 
@@ -202,11 +346,11 @@ namespace Qualcomm.ANF.Runtime
             }
 
             // Native initialization is mandatory-lazy: only initialize once ANF is actually
-            // active and render prerequisites have reached RecordRenderGraph. If this frame
-            // cannot initialize (for example non-Vulkan), later valid frames may retry.
+            // active and render prerequisites have reached RecordRenderGraph. A terminal failure
+            // leaves this context inert; only a not-ready graphics device may be retried.
             if (!anfContext.EnsureNativeInitialized("RecordRenderGraph"))
             {
-                ANFLogger.LogWarning("Upscaler: ANF SDK handle/render event is not initialised — cannot upscale this frame.");
+                LogNativeInitializationFailureOnce(anfContext);
                 return;
             }
 
@@ -434,24 +578,26 @@ namespace Qualcomm.ANF.Runtime
 
         internal static Vector2 GetDispatchJitter(Vector2 subpixelJitter)
         {
-            // Unity 6000.6 supplies pipeline-space jitter in UpscalingIO.subpixelJitter.
+            // Core 17.6 and 17.7 supply pipeline-space jitter in UpscalingIO.subpixelJitter.
             // On-device validation shows the ANF SDK expects the X axis in the
             // opposite convention while preserving Y. Keep that Unity-to-SDK
             // conversion explicit and testable at the managed/native dispatch boundary.
             return new Vector2(-subpixelJitter.x, subpixelJitter.y);
         }
 
-        internal static bool ValidateUnsupportedPath(int numActiveViews, DynamicResolutionType? dynamicResolution, Vector2Int preUpscaleResolution, Vector2Int postUpscaleResolution, out string reason)
+        internal static bool ValidateUnsupportedPath(int numActiveViews, DynamicResolutionType? dynamicResolution, Vector2Int preUpscaleResolution, Vector2Int postUpscaleResolution, out string reason, out string warningCategory)
         {
             if (numActiveViews != 1)
             {
                 reason = $"XR/multi-view is not supported (numActiveViews={numActiveViews})";
+                warningCategory = "multi-view";
                 return false;
             }
 
             if (dynamicResolution.HasValue)
             {
                 reason = $"dynamic resolution is not supported (type={dynamicResolution.Value})";
+                warningCategory = "dynamic-resolution";
                 return false;
             }
 
@@ -459,12 +605,14 @@ namespace Qualcomm.ANF.Runtime
                 postUpscaleResolution.x <= 0 || postUpscaleResolution.y <= 0)
             {
                 reason = $"invalid nonpositive dimensions pre={preUpscaleResolution} post={postUpscaleResolution}";
+                warningCategory = "nonpositive-dimensions";
                 return false;
             }
 
             if ((postUpscaleResolution.x & 1) != 0 || (postUpscaleResolution.y & 1) != 0)
             {
                 reason = $"odd post-upscale dimensions post={postUpscaleResolution}";
+                warningCategory = "odd-post-dimensions";
                 return false;
             }
 
@@ -472,11 +620,66 @@ namespace Qualcomm.ANF.Runtime
                 postUpscaleResolution.y != preUpscaleResolution.y * 2)
             {
                 reason = $"non-exact-2x dimensions pre={preUpscaleResolution} post={postUpscaleResolution}";
+                warningCategory = "non-exact-2x";
                 return false;
             }
 
             reason = null;
+            warningCategory = null;
             return true;
+        }
+
+        internal bool IsInputColorFormatSupported(GraphicsFormat colorFormat)
+        {
+            if (colorFormat == GraphicsFormat.B10G11R11_UFloatPack32)
+            {
+                return true;
+            }
+
+            LogValidationWarningOnce(
+                $"input-color:{colorFormat}",
+                $"Invalid input color format {colorFormat}. Expected B10G11R11_UFloat.");
+            return false;
+        }
+
+        private void LogValidationWarningOnce(string key, string message)
+        {
+            if (m_LoggedValidationWarnings.Add(key))
+            {
+                ANFLogger.LogWarning(message);
+            }
+        }
+
+        private void LogNativeInitializationFailureOnce(ANFUpscalerContext context)
+        {
+            string category = context.NativeInitializationFailureCategory ?? "unavailable";
+            string reason = context.NativeInitializationFailureMessage ?? "ANF SDK handle/render event is not initialised";
+            LogValidationWarningOnce($"native-init:{category}", $"Upscaler: {reason}; bypassing.");
+        }
+
+        private void RecordRetiredNativeHandleCleanupPass(RenderGraph renderGraph)
+        {
+            if (!ANFUpscalerLifecycle.HasRetiredNativeHandles)
+            {
+                return;
+            }
+
+            // Unity Core 17.6 and 17.7 both call DestroyNativeContext from
+            // PluginUpscalerContext.Cleanup and then immediately clear m_NativeContext. A cleanup
+            // callback without a CommandBuffer therefore cannot be the final owner of a handle.
+            // Use a non-cullable unsafe pass to drain the separate retirement queue through the
+            // executing RenderGraph command buffer, even if ANF is otherwise bypassed this frame.
+            using (var builder = renderGraph.AddUnsafePass<RetiredNativeCleanupPassData>(
+                       "ANF Retired Native Handle Cleanup",
+                       out _))
+            {
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc((RetiredNativeCleanupPassData data, UnsafeGraphContext context) =>
+                {
+                    var cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    ANFUpscalerLifecycle.ScheduleRetiredNativeHandleCleanup(cmd);
+                });
+            }
         }
 
         private bool ValidateFormats(RenderGraph renderGraph, UpscalingIO io, out uint depthFormat)
@@ -484,23 +687,26 @@ namespace Qualcomm.ANF.Runtime
             depthFormat = _anfFormatD32Float;
 
             var colorDesc = renderGraph.GetTextureDesc(io.cameraColor);
-            if (colorDesc.colorFormat != GraphicsFormat.B10G11R11_UFloatPack32)
+            if (!IsInputColorFormatSupported(colorDesc.colorFormat))
             {
-                ANFLogger.LogWarning($"Invalid input color format {colorDesc.colorFormat}. Expected B10G11R11_UFloat.");
                 return false;
             }
 
             var depthDesc = renderGraph.GetTextureDesc(io.cameraDepth);
             if (!TryGetAnfDepthFormat(depthDesc.depthBufferBits, out depthFormat))
             {
-                ANFLogger.LogWarning($"Invalid depth format. Expected 32-bit or 24-bit depth; got {depthDesc.depthBufferBits}. Falling back to bypass blit.");
+                LogValidationWarningOnce(
+                    $"depth:{depthDesc.depthBufferBits}",
+                    $"Invalid depth format. Expected 32-bit or 24-bit depth; got {depthDesc.depthBufferBits}. Falling back to bypass blit.");
                 return false;
             }
 
             var mvDesc = renderGraph.GetTextureDesc(io.motionVectorColor);
             if (mvDesc.colorFormat != GraphicsFormat.R16G16_SFloat)
             {
-                ANFLogger.LogWarning($"Invalid motion vector format {mvDesc.colorFormat}. Expected R16G16_SFloat.");
+                LogValidationWarningOnce(
+                    $"motion-vectors:{mvDesc.colorFormat}",
+                    $"Invalid motion vector format {mvDesc.colorFormat}. Expected R16G16_SFloat.");
                 return false;
             }
 
@@ -517,6 +723,10 @@ namespace Qualcomm.ANF.Runtime
 #endif
 
             return true;
+        }
+
+        private sealed class RetiredNativeCleanupPassData
+        {
         }
 
         private class PassData
@@ -540,9 +750,15 @@ namespace Qualcomm.ANF.Runtime
         private static long s_NextSequenceId;
 
         private bool _cleanupRequested;
+        private bool _nativeInitializationFailed;
+        private string _nativeInitializationFailureCategory;
+        private string _nativeInitializationFailureMessage;
 
         internal IntPtr NativeHandle => m_NativeContext?.Handle ?? IntPtr.Zero;
         internal bool IsNativeReadyForScheduling => !_cleanupRequested && NativeHandle != IntPtr.Zero;
+        internal bool IsTerminallyInert => _nativeInitializationFailed;
+        internal string NativeInitializationFailureCategory => _nativeInitializationFailureCategory;
+        internal string NativeInitializationFailureMessage => _nativeInitializationFailureMessage;
 
         public ANFUpscalerContext(Vector2Int displayResolution)
             : base(displayResolution)
@@ -577,46 +793,145 @@ namespace Qualcomm.ANF.Runtime
 
         internal bool EnsureNativeInitialized(string reason)
         {
+            if (_nativeInitializationFailed)
+            {
+                return false;
+            }
+
             if (_cleanupRequested)
             {
                 ANFLogger.LogWarning($"Upscaler context: cleanup was already requested; lazy init skipped for {reason}.");
                 return false;
             }
 
+            _nativeInitializationFailureCategory = null;
+            _nativeInitializationFailureMessage = null;
             m_NativeContext ??= new ANFUpscalerNativeContextRef();
 
             if (m_NativeContext.Handle != IntPtr.Zero)
             {
-                return ANFUpscalerLifecycle.EnsureRenderEventFunc(reason) != IntPtr.Zero;
+                if (TryEnsureRenderEventFunc(reason, out string renderEventFailure))
+                {
+                    return true;
+                }
+
+                MarkNativeInitializationFailure("render-event-function", renderEventFailure, terminal: true);
+                RetireFailedNativeHandle();
+                return false;
             }
 
             ANFUpscalerLifecycle.AssertMainThread($"Context.EnsureNativeInitialized:{reason}");
 
-            if (!ANFUpscalerLifecycle.BypassGraphicsApiCheckForTests && SystemInfo.graphicsDeviceType != UnityEngine.Rendering.GraphicsDeviceType.Vulkan)
+            if (!ANFUpscalerLifecycle.IsGraphicsApiSupported(out var graphicsApi))
             {
-                ANFLogger.LogWarning($"Upscaler context: Unsupported graphics API {SystemInfo.graphicsDeviceType}. ANF requires Vulkan. Lazy init skipped for {reason}.");
+                bool graphicsDeviceReady = ANFUpscalerLifecycle.IsGraphicsDeviceReady(graphicsApi);
+                string failureCategory = graphicsDeviceReady ? "unsupported-graphics-api" : "graphics-device-not-ready";
+                string failureMessage = graphicsDeviceReady
+                    ? $"unsupported graphics API {graphicsApi}; ANF requires Vulkan"
+                    : $"graphics device is not ready ({graphicsApi}); ANF initialization will be retried";
+                MarkNativeInitializationFailure(failureCategory, failureMessage, terminal: graphicsDeviceReady);
                 return false;
             }
 
             ANFLogger.LogInfo($"Upscaler context: lazy native init attempt ({reason}).");
-            int initResult = ANFUpscalerLifecycle.NativeApi.Initialise(out var handle);
+            int initResult;
+            IntPtr handle;
+            try
+            {
+                initResult = ANFUpscalerLifecycle.NativeApi.Initialise(out handle);
+            }
+            catch (Exception exception)
+            {
+                MarkNativeInitializationFailure(
+                    "initialise",
+                    $"AnfInitialise threw {exception.GetType().Name}: {exception.Message}",
+                    terminal: true);
+                return false;
+            }
+
             if (initResult != 0 || handle == IntPtr.Zero)
             {
-                ANFLogger.LogWarning($"Upscaler context: AnfInitialise returned {initResult} (handle={handle}) during lazy init ({reason}).");
+                MarkNativeInitializationFailure(
+                    "initialise",
+                    $"AnfInitialise returned {initResult} (handle={handle})",
+                    terminal: true);
                 return false;
             }
 
             m_NativeContext.Handle = handle;
-            int enabledResult = ANFUpscalerLifecycle.NativeApi.SetEnabled(m_NativeContext.Handle, 1);
-            if (enabledResult != 0)
+            int enabledResult;
+            try
             {
-                ANFLogger.LogWarning($"Upscaler context: AnfSetEnabled returned {enabledResult} during lazy init ({reason}); deferring native destroy to DestroyNativeContext(CommandBuffer) cleanup callback path.");
-                ShutdownNative(ANFUpscalerLifecycle.ShutdownReason.ContextCleanup, terminal: true, fromCleanupCallback: false, cmd: null, nativeContext: m_NativeContext);
+                enabledResult = ANFUpscalerLifecycle.NativeApi.SetEnabled(m_NativeContext.Handle, 1);
+            }
+            catch (Exception exception)
+            {
+                MarkNativeInitializationFailure(
+                    "set-enabled",
+                    $"AnfSetEnabled threw {exception.GetType().Name}: {exception.Message}",
+                    terminal: true);
+                RetireFailedNativeHandle();
                 return false;
             }
-            ANFLogger.LogInfo($"Upscaler context: lazy init succeeded (handle={m_NativeContext.Handle}).");
 
-            return ANFUpscalerLifecycle.EnsureRenderEventFunc(reason) != IntPtr.Zero;
+            if (enabledResult != 0)
+            {
+                MarkNativeInitializationFailure(
+                    "set-enabled",
+                    $"AnfSetEnabled returned {enabledResult}",
+                    terminal: true);
+                RetireFailedNativeHandle();
+                return false;
+            }
+
+            if (!TryEnsureRenderEventFunc(reason, out string initializedRenderEventFailure))
+            {
+                MarkNativeInitializationFailure("render-event-function", initializedRenderEventFailure, terminal: true);
+                RetireFailedNativeHandle();
+                return false;
+            }
+
+            ANFLogger.LogInfo($"Upscaler context: lazy init succeeded (handle={m_NativeContext.Handle}).");
+            return true;
+        }
+
+        private void MarkNativeInitializationFailure(string category, string message, bool terminal)
+        {
+            _nativeInitializationFailureCategory = category;
+            _nativeInitializationFailureMessage = message;
+            _nativeInitializationFailed = terminal;
+        }
+
+        private static bool TryEnsureRenderEventFunc(string reason, out string failureMessage)
+        {
+            try
+            {
+                if (ANFUpscalerLifecycle.EnsureRenderEventFunc(reason) != IntPtr.Zero)
+                {
+                    failureMessage = null;
+                    return true;
+                }
+
+                failureMessage = "native render-event function is unavailable";
+            }
+            catch (Exception exception)
+            {
+                failureMessage = $"native render-event function lookup threw {exception.GetType().Name}: {exception.Message}";
+            }
+
+            return false;
+        }
+
+        private void RetireFailedNativeHandle()
+        {
+            ShutdownNative(
+                ANFUpscalerLifecycle.ShutdownReason.ContextCleanup,
+                terminal: true,
+                fromCleanupCallback: false,
+                cmd: null,
+                nativeContext: m_NativeContext,
+                markContextCleanup: false,
+                suppressMissingCommandBufferWarning: true);
         }
 
         protected override void DestroyNativeContext(CommandBuffer cmd, ANFUpscalerNativeContextRef nativeContext)
@@ -634,13 +949,23 @@ namespace Qualcomm.ANF.Runtime
             return ShutdownNative(reason, terminal, fromCleanupCallback, cmd, m_NativeContext);
         }
 
-        private bool ShutdownNative(ANFUpscalerLifecycle.ShutdownReason reason, bool terminal, bool fromCleanupCallback, CommandBuffer cmd, ANFUpscalerNativeContextRef nativeContext)
+        private bool ShutdownNative(
+            ANFUpscalerLifecycle.ShutdownReason reason,
+            bool terminal,
+            bool fromCleanupCallback,
+            CommandBuffer cmd,
+            ANFUpscalerNativeContextRef nativeContext,
+            bool markContextCleanup = true,
+            bool suppressMissingCommandBufferWarning = false)
         {
             ANFUpscalerLifecycle.AssertMainThread($"Context.ShutdownNative:{reason}");
 
             IntPtr liveHandle = nativeContext?.Handle ?? IntPtr.Zero;
-
             bool hadHandle = liveHandle != IntPtr.Zero;
+            bool cleanupEventFuncAvailable;
+            bool currentHandleScheduled = ANFUpscalerLifecycle.TryScheduleCleanupEvents(
+                cmd, liveHandle, out cleanupEventFuncAvailable);
+
             if (_cleanupRequested && !hadHandle)
             {
                 return false;
@@ -648,7 +973,7 @@ namespace Qualcomm.ANF.Runtime
 
             if (!hadHandle)
             {
-                if (terminal)
+                if (terminal && markContextCleanup)
                 {
                     _cleanupRequested = true;
                 }
@@ -657,49 +982,41 @@ namespace Qualcomm.ANF.Runtime
             }
 
             var handle = liveHandle;
-            if (cmd == null)
+            if (!currentHandleScheduled)
             {
-                string message = $"Upscaler context: Cleanup/Shutdown called without CommandBuffer; retaining native handle until DestroyNativeContext(CommandBuffer) can schedule cleanup callback handle={handle}.";
-                if (ANFUpscalerLifecycle.ShouldDowngradeNullCommandBufferShutdown(reason))
+                if (cmd == null)
                 {
-                    ANFLogger.LogInfo(message);
+                    string ownership = terminal ? "queued for deferred cleanup" : "still owned by this context";
+                    string message = $"Upscaler context: Cleanup/Shutdown called without CommandBuffer; native handle {ownership} handle={handle}.";
+                    if (suppressMissingCommandBufferWarning || ANFUpscalerLifecycle.ShouldDowngradeNullCommandBufferShutdown(reason))
+                    {
+                        ANFLogger.LogInfo(message);
+                    }
+                    else
+                    {
+                        ANFLogger.LogWarning(message);
+                    }
                 }
-                else
+                else if (!cleanupEventFuncAvailable)
                 {
-                    ANFLogger.LogWarning(message);
+                    string ownership = terminal ? "queued for deferred cleanup" : "remains owned by this context";
+                    ANFLogger.LogWarning($"Upscaler context: cleanup event function unavailable; native handle {ownership} handle={handle}.");
                 }
 
                 if (terminal)
                 {
-                    _cleanupRequested = true;
+                    ANFUpscalerLifecycle.RetireNativeHandle(handle);
+                    if (nativeContext != null)
+                    {
+                        nativeContext.Handle = IntPtr.Zero;
+                    }
+                    if (markContextCleanup)
+                    {
+                        _cleanupRequested = true;
+                    }
                 }
 
                 return false;
-            }
-
-            IntPtr cleanupEventFunc = ANFUpscalerLifecycle.NativeApi.GetCleanupEventFunc();
-            if (cleanupEventFunc == IntPtr.Zero)
-            {
-                ANFLogger.LogWarning($"Upscaler context: cleanup event function unavailable; retaining native handle until cleanup callback path is available handle={handle}.");
-                if (terminal)
-                {
-                    _cleanupRequested = true;
-                }
-
-                return false;
-            }
-
-            var scheduler = ANFUpscalerLifecycle.CleanupEventSchedulerForTests;
-            if (scheduler != null)
-            {
-                // DestroyNativeContext(CommandBuffer) contract: schedule one render-thread
-                // cleanup event carrying the native context handle.
-                scheduler(cmd, cleanupEventFunc, 0, handle);
-            }
-            else
-            {
-                // Keep runtime cleanup path identical to the test scheduler contract.
-                cmd.IssuePluginEventAndData(cleanupEventFunc, 0, handle);
             }
 
             if (nativeContext != null)
@@ -707,49 +1024,14 @@ namespace Qualcomm.ANF.Runtime
                 nativeContext.Handle = IntPtr.Zero;
             }
 
-            _cleanupRequested = terminal || _cleanupRequested;
+            if (markContextCleanup)
+            {
+                _cleanupRequested = terminal || _cleanupRequested;
+            }
             ANFLogger.LogInfo($"Upscaler context: native destroy requested reason={reason} terminal={terminal} cleanupCallback={fromCleanupCallback} handle={handle}.");
             return true;
         }
     }
 
-#if UNITY_EDITOR
-    [InitializeOnLoad]
-#endif
-    // [Preserve] keeps this class and its methods from being stripped by IL2CPP.
-    // RegisterANFUpscaler is not referenced by any other type; it is discovered
-    // solely via [RuntimeInitializeOnLoadMethod] and [InitializeOnLoad].  Without
-    // [Preserve] and the link.xml entry, IL2CPP may remove it before the Unity
-    // runtime can find it, causing ANFUpscaler to never be registered.
-    [Preserve]
-    static class RegisterANFUpscaler
-    {
-        // Editor: [InitializeOnLoad] triggers this constructor so the upscaler
-        // appears in the Inspector dropdown without a Play-mode session.
-        [Preserve]
-        static RegisterANFUpscaler()
-        {
-            ANFLogger.LogInfo("Upscaler: RegisterANFUpscaler static ctor — registering ANFUpscaler.");
-            ANFUpscalerLifecycle.EnsureSubscribed();
-            UpscalerRegistry.Register<ANFUpscaler, ANFUpscalerOptions>(ANFUpscaler.UpscalerName);
-        }
-
-        // Runtime: SubsystemRegistration fires before the render pipeline is
-        // constructed, ensuring ANFUpscaler is in UpscalerRegistry when URP
-        // snapshots the registry during pipeline-asset load.
-        [Preserve]
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        static void InitRuntime()
-        {
-            // Android startup marker — confirms Qualcomm.ANF.Runtime is active
-            // independently of sample intent parsing (ci/test_android.py).
-#if UNITY_ANDROID && !UNITY_EDITOR
-            Debug.Log("[ANF] Runtime initialized (Qualcomm.ANF.Runtime, SubsystemRegistration).");
-#endif
-            ANFUpscalerLifecycle.SubsystemRegistrationReset();
-            ANFLogger.LogInfo("Upscaler: RegisterANFUpscaler.InitRuntime (SubsystemRegistration) — registering ANFUpscaler.");
-            UpscalerRegistry.Register<ANFUpscaler, ANFUpscalerOptions>(ANFUpscaler.UpscalerName);
-            ANFUpscalerLifecycle.EnsureSubscribed();
-        }
-    }
 }
+#endif

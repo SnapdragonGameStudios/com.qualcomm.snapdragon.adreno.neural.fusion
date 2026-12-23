@@ -1,0 +1,30 @@
+{
+    "name": "Qualcomm.ANF.Editor",
+    "rootNamespace": "Qualcomm.ANF.Editor",
+    "references": [
+        "Qualcomm.ANF.Runtime",
+        "Unity.RenderPipelines.Core.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.render-pipelines.core",
+            "expression": "[17.6.0,17.7.0)",
+            "define": "ANF_CORE_17_6"
+        },
+        {
+            "name": "com.unity.render-pipelines.core",
+            "expression": "17.7.0",
+            "define": "ANF_CORE_17_7"
+        }
+    ],
+    "noEngineReferences": false
+}

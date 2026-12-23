@@ -7,6 +7,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [1.3.0]
+
+### Added
+- Support for Unity 6.7 (6000.7.x, Core/URP 17.7.x) alongside Unity 6.6.
+- ANF reports when a device cannot run it, so URP falls back to another upscaler.
+- Reference-only C/C++ source and headers for the native plugin under `Native~/`
+  (`src/` and `include/`).
+
+### Changed
+- The package no longer depends on `com.unity.ugui` or `com.unity.inputsystem`.
+
+### Upgrade notes
+- Unity 6.7: add ANF (`qualcomm.anf`) to the URP Asset's upscaler priority list;
+  the Unity 6.6 selection does not carry over.
+
 ## [1.2.0]
 - Updated internal ANF SDK
 

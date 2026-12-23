@@ -46,19 +46,23 @@
 // The native plugin (anf_unity) emits its own log lines via two paths,
 // selected based on whether a Unity log callback is registered:
 //
-//   1. Unity callback (primary): AnfSetUnityLogCallback registers a C# delegate
-//      that the native side calls for each log line that passes the native verbosity
-//      filter.  The callback receives (int level, string message) and routes the
-//      message to Debug.Log / Debug.LogWarning / Debug.LogError directly (not
-//      through ANFLogger, to avoid double-filtering).  When the callback is set,
-//      Android logcat emission is skipped entirely.
-//      The callback is installed and owned by AnfSampleController via its
-//      _EmitStartupDiagnostics() [RuntimeInitializeOnLoadMethod].
+//   1. Unity callback (optional, Editor only in the samples): AnfSetUnityLogCallback
+//      registers a C# delegate that the native side calls for each log line that
+//      passes the native verbosity filter.  The callback receives (int level,
+//      string message) and routes the message to Debug.Log / Debug.LogWarning /
+//      Debug.LogError directly (not through ANFLogger, to avoid double-filtering).
+//      When the callback is set, Android logcat emission is skipped entirely.
+//      The package never registers a callback itself; the samples register one only
+//      in the Editor.
+//      DO NOT register a managed callback on devices (IL2CPP).  Native threads,
+//      including the render thread, would call into managed code on every log line;
+//      IL2CPP attaches those threads and then waits for them in
+//      Runtime::Shutdown, which added about 2-4 s to quitting the app (measured on
+//      a Snapdragon device with Unity 6000.7.0b9; ~1.4 s without the callback).
 //
-//   2. Android logcat fallback: __android_log_print with tag "[ANF-Native]".
-//      Used only when no Unity callback is registered — for example, before
-//      AnfSampleController._EmitStartupDiagnostics() runs, or in non-sample
-//      builds that do not install a callback.  These lines are filterable with:
+//   2. Android logcat (default on devices): __android_log_print with tag
+//      "[ANF-Native]", used whenever no Unity callback is registered.  These lines
+//      are filterable with:
 //        adb logcat -s "[ANF-Native]"
 //
 // INITIALIZATION AND LEVEL CHANGE FLOW

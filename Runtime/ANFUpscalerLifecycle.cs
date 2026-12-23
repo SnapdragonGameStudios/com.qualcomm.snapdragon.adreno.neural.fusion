@@ -5,7 +5,9 @@
 //
 //=============================================================================
 
+#if ANF_CORE_17_7 || (ANF_CORE_17_6 && ENABLE_UPSCALER_FRAMEWORK)
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using UnityEngine;
@@ -17,8 +19,17 @@ using UnityEditor;
 
 namespace Qualcomm.ANF.Runtime
 {
+    internal enum AnfDeviceSupport : int
+    {
+        NotReady = -1,
+        NotSupported = 0,
+        Supported = 1,
+        ProbeFailed = 2,
+    }
+
     internal interface IAnfNativeApi
     {
+        AnfDeviceSupport QueryDeviceSupport();
         int Initialise(out IntPtr handle);
         int SetEnabled(IntPtr handle, int enabled);
         int SetDispatchParams(IntPtr handle, uint sequenceId, float jitterX, float jitterY, int reset, uint depthFormat, int inputWidth, int inputHeight, int outputWidth, int outputHeight);
@@ -30,6 +41,9 @@ namespace Qualcomm.ANF.Runtime
     internal sealed class AnfNativeApi : IAnfNativeApi
     {
         private const string LibraryName = "anf_unity";
+
+        [DllImport(LibraryName, EntryPoint = "AnfQueryDeviceSupport")]
+        private static extern int AnfQueryDeviceSupportNative();
 
         [DllImport(LibraryName, EntryPoint = "AnfInitialise")]
         private static extern int AnfInitialise(out IntPtr handle);
@@ -70,6 +84,11 @@ namespace Qualcomm.ANF.Runtime
 
         [DllImport(LibraryName, EntryPoint = "AnfGetCleanupEventFunc")]
         private static extern IntPtr AnfGetCleanupEventFunc();
+
+        public AnfDeviceSupport QueryDeviceSupport()
+        {
+            return (AnfDeviceSupport)AnfQueryDeviceSupportNative();
+        }
 
         public int Initialise(out IntPtr handle) => AnfInitialise(out handle);
 
@@ -140,19 +159,59 @@ namespace Qualcomm.ANF.Runtime
         }
 
         private static readonly object s_Gate = new object();
+        private static readonly List<IntPtr> s_RetiredNativeHandles = new List<IntPtr>();
         private static IAnfNativeApi s_NativeApi = new AnfNativeApi();
         private static IntPtr s_RenderEventFunc = IntPtr.Zero;
         private static int s_MainThreadId;
         private static bool s_Subscribed;
         private static bool s_BypassGraphicsApiCheckForTests;
+        private static int s_LastReportedRetiredNativeHandleCount;
+#if UNITY_EDITOR || DEBUG
+        private static GraphicsDeviceType? s_GraphicsDeviceTypeOverrideForTests;
+#endif
         private static int s_SubscriptionSetupCount;
 
         internal static Action<CommandBuffer, IntPtr, int, IntPtr> CleanupEventSchedulerForTests;
+#if UNITY_EDITOR || DEBUG
+        internal static int RetiredNativeHandleCountForTests => s_RetiredNativeHandles.Count;
+        internal static bool IsNativeHandleRetiredForTests(IntPtr handle) => s_RetiredNativeHandles.Contains(handle);
+#endif
 
+        internal static bool HasRetiredNativeHandles => s_RetiredNativeHandles.Count > 0;
         internal static IAnfNativeApi NativeApi => s_NativeApi;
         internal static IntPtr RenderEventFunc => s_RenderEventFunc;
         internal static bool BypassGraphicsApiCheckForTests => s_BypassGraphicsApiCheckForTests;
         internal static int SubscriptionSetupCount { get { lock (s_Gate) { return s_SubscriptionSetupCount; } } }
+
+        internal static bool IsGraphicsApiSupported(out GraphicsDeviceType graphicsApi)
+        {
+#if UNITY_EDITOR || DEBUG
+            graphicsApi = s_GraphicsDeviceTypeOverrideForTests ?? SystemInfo.graphicsDeviceType;
+#else
+            graphicsApi = SystemInfo.graphicsDeviceType;
+#endif
+            return s_BypassGraphicsApiCheckForTests || graphicsApi == GraphicsDeviceType.Vulkan;
+        }
+
+        internal static bool IsGraphicsDeviceReady(GraphicsDeviceType graphicsApi)
+        {
+            return graphicsApi != GraphicsDeviceType.Null &&
+                   !string.Equals(graphicsApi.ToString(), "Unknown", StringComparison.Ordinal);
+        }
+
+        internal static bool IsAndroidPlayerOrTestBypass
+        {
+            get
+            {
+#if UNITY_EDITOR || DEBUG
+                if (s_BypassGraphicsApiCheckForTests)
+                {
+                    return true;
+                }
+#endif
+                return Application.platform == RuntimePlatform.Android;
+            }
+        }
         internal static int CurrentGeneration => 0;
         internal static long NextOrder => 0;
         internal static int TrackedInstanceCount => 0;
@@ -215,13 +274,17 @@ namespace Qualcomm.ANF.Runtime
         internal static void SubsystemRegistrationReset()
         {
             EnsureMainThreadCaptured();
+            ANFUpscaler.ResetDeviceSupportCache();
+            WarnIfRetiredNativeHandlesRemain(
+                "SubsystemRegistrationReset",
+                "no command buffer is available; retaining ownership in the lifecycle retirement queue");
             lock (s_Gate)
             {
                 s_RenderEventFunc = IntPtr.Zero;
                 s_Subscribed = false;
                 s_SubscriptionSetupCount = 0;
             }
-            ANFLogger.LogInfo("Upscaler lifecycle: SubsystemRegistration cleanup-before-static-reset complete.");
+            ANFLogger.LogInfo("Upscaler lifecycle: SubsystemRegistration reset completed; pending retired handles remain owned until a cleanup event is scheduled.");
         }
 
         internal static IntPtr EnsureRenderEventFunc(string reason)
@@ -235,6 +298,198 @@ namespace Qualcomm.ANF.Runtime
             s_RenderEventFunc = s_NativeApi.GetRenderEventFunc();
             ANFLogger.LogInfo($"Upscaler lifecycle: render-event function fetched/refetched for {reason}: {s_RenderEventFunc}.");
             return s_RenderEventFunc;
+        }
+
+        internal static void RetireNativeHandle(IntPtr handle)
+        {
+            AssertMainThread("RetireNativeHandle");
+            if (handle == IntPtr.Zero || s_RetiredNativeHandles.Contains(handle))
+            {
+                return;
+            }
+
+            // PluginUpscalerContext.Cleanup clears its managed context immediately after
+            // DestroyNativeContext returns, so keep unscheduled handles outside that field.
+            s_RetiredNativeHandles.Add(handle);
+        }
+
+        internal static bool TryScheduleCleanupEvents(
+            CommandBuffer cmd,
+            IntPtr currentHandle,
+            out bool cleanupEventFuncAvailable)
+        {
+            AssertMainThread("TryScheduleCleanupEvents");
+            cleanupEventFuncAvailable = false;
+            if (cmd == null)
+            {
+                return false;
+            }
+
+            bool hasRetiredHandles = s_RetiredNativeHandles.Count > 0;
+            if (currentHandle == IntPtr.Zero && !hasRetiredHandles)
+            {
+                return false;
+            }
+
+            IntPtr cleanupEventFunc;
+            try
+            {
+                cleanupEventFunc = s_NativeApi.GetCleanupEventFunc();
+            }
+            catch (Exception exception)
+            {
+                if (currentHandle == IntPtr.Zero && hasRetiredHandles)
+                {
+                    WarnIfRetiredNativeHandlesRemain(
+                        "RenderGraph cleanup pass",
+                        $"native cleanup event lookup failed ({exception.GetType().Name}); retaining ownership in the lifecycle retirement queue");
+                }
+                return false;
+            }
+
+            if (cleanupEventFunc == IntPtr.Zero)
+            {
+                if (currentHandle == IntPtr.Zero && hasRetiredHandles)
+                {
+                    WarnIfRetiredNativeHandlesRemain(
+                        "RenderGraph cleanup pass",
+                        "the native cleanup event function is unavailable; retaining ownership in the lifecycle retirement queue");
+                }
+                return false;
+            }
+
+            cleanupEventFuncAvailable = true;
+            bool currentHandleIsRetired = currentHandle != IntPtr.Zero && s_RetiredNativeHandles.Contains(currentHandle);
+            ScheduleRetiredNativeHandles(cmd, cleanupEventFunc);
+
+            if (currentHandle == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (!currentHandleIsRetired)
+            {
+                ScheduleCleanupEvent(cmd, cleanupEventFunc, currentHandle);
+            }
+            return true;
+        }
+
+        internal static int ScheduleRetiredNativeHandleCleanup(CommandBuffer cmd)
+        {
+            AssertMainThread("ScheduleRetiredNativeHandleCleanup");
+            if (cmd == null || s_RetiredNativeHandles.Count == 0)
+            {
+                return 0;
+            }
+
+            IntPtr cleanupEventFunc;
+            try
+            {
+                cleanupEventFunc = s_NativeApi.GetCleanupEventFunc();
+            }
+            catch (Exception exception)
+            {
+                WarnIfRetiredNativeHandlesRemain(
+                    "RenderGraph cleanup pass",
+                    $"native cleanup event lookup failed ({exception.GetType().Name}); retaining ownership in the lifecycle retirement queue");
+                return 0;
+            }
+
+            if (cleanupEventFunc == IntPtr.Zero)
+            {
+                WarnIfRetiredNativeHandlesRemain(
+                    "RenderGraph cleanup pass",
+                    "the native cleanup event function is unavailable; retaining ownership in the lifecycle retirement queue");
+                return 0;
+            }
+
+            return ScheduleRetiredNativeHandles(cmd, cleanupEventFunc);
+        }
+
+        private static int ScheduleRetiredNativeHandles(CommandBuffer cmd, IntPtr cleanupEventFunc)
+        {
+            int scheduledCount = 0;
+            while (s_RetiredNativeHandles.Count > 0)
+            {
+                IntPtr retiredHandle = s_RetiredNativeHandles[0];
+                ScheduleCleanupEvent(cmd, cleanupEventFunc, retiredHandle);
+                s_RetiredNativeHandles.RemoveAt(0);
+                scheduledCount++;
+            }
+
+            if (s_RetiredNativeHandles.Count == 0)
+            {
+                s_LastReportedRetiredNativeHandleCount = 0;
+            }
+            return scheduledCount;
+        }
+
+        private static void ScheduleCleanupEvent(CommandBuffer cmd, IntPtr cleanupEventFunc, IntPtr handle)
+        {
+            var scheduler = CleanupEventSchedulerForTests;
+            if (scheduler != null)
+            {
+                scheduler(cmd, cleanupEventFunc, 0, handle);
+            }
+            else
+            {
+                cmd.IssuePluginEventAndData(cleanupEventFunc, 0, handle);
+            }
+        }
+
+        internal static AnfDeviceSupport QueryDeviceSupport(out string failureReason)
+        {
+            try
+            {
+                failureReason = null;
+                return s_NativeApi.QueryDeviceSupport();
+            }
+            catch (EntryPointNotFoundException exception)
+            {
+                failureReason = $"native device-support query is unavailable ({exception.GetType().Name}).";
+                return AnfDeviceSupport.NotSupported;
+            }
+            catch (DllNotFoundException exception)
+            {
+                failureReason = $"native plugin library is unavailable ({exception.GetType().Name}).";
+                return AnfDeviceSupport.NotSupported;
+            }
+        }
+
+        internal static bool TryProbeNativePlugin(out string failureReason)
+        {
+            try
+            {
+                IntPtr renderEventFunc = s_RenderEventFunc;
+                if (renderEventFunc == IntPtr.Zero)
+                {
+                    renderEventFunc = s_NativeApi.GetRenderEventFunc();
+                    if (renderEventFunc != IntPtr.Zero)
+                    {
+                        s_RenderEventFunc = renderEventFunc;
+                    }
+                }
+
+                if (renderEventFunc == IntPtr.Zero)
+                {
+                    failureReason = "native render-event entry point returned a null function pointer.";
+                    return false;
+                }
+
+                if (s_NativeApi.GetCleanupEventFunc() == IntPtr.Zero)
+                {
+                    failureReason = "native cleanup-event entry point returned a null function pointer.";
+                    return false;
+                }
+
+                failureReason = null;
+                return true;
+            }
+            catch (Exception exception)
+            {
+                failureReason = $"native plugin entry-point probe failed ({exception.GetType().Name}: {exception.Message}).";
+                return false;
+            }
         }
 
         internal static void ShutdownAll(ShutdownReason reason, bool terminal, int? generationGuard = null, long? createdBeforeOrEqual = null, bool prune = true)
@@ -277,6 +532,29 @@ namespace Qualcomm.ANF.Runtime
         private static void EnsureMainThreadCaptured()
         {
             Interlocked.CompareExchange(ref s_MainThreadId, Thread.CurrentThread.ManagedThreadId, 0);
+        }
+
+        // Lifecycle callbacks do not provide a CommandBuffer, so their only safe option is to
+        // preserve the queue and report its size. If Unity unloads this managed domain before a
+        // later RenderGraph frame, the warning is the explicit report that those handles could
+        // not be drained; never clear them silently here.
+        private static void WarnIfRetiredNativeHandlesRemain(string reason, string ownershipNote)
+        {
+            int count = s_RetiredNativeHandles.Count;
+            if (count == 0)
+            {
+                s_LastReportedRetiredNativeHandleCount = 0;
+                return;
+            }
+
+            if (s_LastReportedRetiredNativeHandleCount == count)
+            {
+                return;
+            }
+
+            ANFLogger.LogWarning(
+                $"Upscaler lifecycle: {reason} could not schedule destruction for {count} retired native ANF handle(s); {ownershipNote}.");
+            s_LastReportedRetiredNativeHandleCount = count;
         }
 
         private static void OnActiveRenderPipelineDisposed()
@@ -349,6 +627,9 @@ namespace Qualcomm.ANF.Runtime
 
         private static void ZeroRenderEventFuncIfNoLiveHandles(string reason)
         {
+            WarnIfRetiredNativeHandlesRemain(
+                reason,
+                "the lifecycle callback has no command buffer; retaining ownership in the lifecycle retirement queue while this managed domain remains loaded");
             lock (s_Gate)
             {
                 if (s_RenderEventFunc != IntPtr.Zero)
@@ -378,15 +659,27 @@ namespace Qualcomm.ANF.Runtime
         }
 #endif
 
+        // Test-only API replacement may discard handles owned by an earlier fixture.
         internal static void SetNativeApiForTests(IAnfNativeApi nativeApi)
         {
+            ANFUpscaler.ResetDeviceSupportCache();
             s_NativeApi = nativeApi ?? new AnfNativeApi();
+            s_RetiredNativeHandles.Clear();
+            s_LastReportedRetiredNativeHandleCount = 0;
             s_RenderEventFunc = IntPtr.Zero;
             s_BypassGraphicsApiCheckForTests = false;
+            s_GraphicsDeviceTypeOverrideForTests = null;
         }
 
+        internal static void SetGraphicsDeviceTypeForTests(GraphicsDeviceType graphicsApi)
+        {
+            s_GraphicsDeviceTypeOverrideForTests = graphicsApi;
+        }
+
+        // Test-only reset; production code must not clear the retirement queue here.
         internal static void ResetForTests(IAnfNativeApi nativeApi = null, bool bypassGraphicsApiCheck = false)
         {
+            ANFUpscaler.ResetDeviceSupportCache();
             Interlocked.Exchange(ref s_MainThreadId, Thread.CurrentThread.ManagedThreadId);
             lock (s_Gate)
             {
@@ -394,10 +687,13 @@ namespace Qualcomm.ANF.Runtime
                 s_Subscribed = false;
                 s_SubscriptionSetupCount = 0;
             }
+            s_RetiredNativeHandles.Clear();
+            s_LastReportedRetiredNativeHandleCount = 0;
 
             CleanupEventSchedulerForTests = null;
             s_NativeApi = nativeApi ?? new AnfNativeApi();
             s_BypassGraphicsApiCheckForTests = bypassGraphicsApiCheck;
+            s_GraphicsDeviceTypeOverrideForTests = null;
         }
 
         internal static void AdvanceGenerationForTests()
@@ -406,3 +702,4 @@ namespace Qualcomm.ANF.Runtime
 #endif
     }
 }
+#endif

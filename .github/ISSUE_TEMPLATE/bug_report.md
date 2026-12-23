@@ -30,4 +30,3 @@ If applicable, add screenshots or a screen recording to help explain the visual 
  - Render Scale: [e.g. 0.6667]
  - Platform: [e.g. Android device model / chipset, Windows Standalone, Editor]
  - Graphics API: [e.g. Vulkan, OpenGLES3, Direct3D11]
- - Scripting Define Symbols enabled: [e.g. ENABLE_UPSCALER_FRAMEWORK]
